@@ -389,14 +389,23 @@ export class ProcessSupervisor extends EventEmitter {
 
   /**
    * Resolves a command configuration to an optimal executable and arguments.
-   * On Windows, maps npm, npx, pnpm, and yarn directly to their Node entrypoint scripts
-   * to eliminate batch-file console windows completely.
+   * On Windows, inspects package.json scripts and maps npm, npx, pnpm, and yarn
+   * directly to their Node entrypoint scripts to eliminate batch-file console windows completely.
    */
   private resolveCommand(config: ProcessConfig): { binary: string; args: string[] } {
     if (process.platform === 'win32') {
       const nodeExec = resolveNodeBinary(config.nodePath);
       const nodeDir = path.dirname(nodeExec);
       const scriptBase = path.basename(config.script).toLowerCase().replace(/\.(cmd|bat|exe)$/, '');
+
+      // For package manager scripts (npm start, npm run dev, pnpm start, yarn start):
+      // Inspect package.json in cwd to resolve the underlying command directly to Node.js
+      if (['npm', 'pnpm', 'yarn'].includes(scriptBase)) {
+        const directNode = this.resolveNpmScriptToNode(config.cwd, config.args || [], nodeExec);
+        if (directNode) {
+          return directNode;
+        }
+      }
 
       // Check for npm
       if (scriptBase === 'npm') {
@@ -442,6 +451,76 @@ export class ProcessSupervisor extends EventEmitter {
     // Non-Windows: run via standard shell
     const fullCmd = [config.script, ...(config.args || [])].join(' ');
     return { binary: '/bin/sh', args: ['-c', fullCmd] };
+  }
+
+  /**
+   * Attempts to resolve an npm/pnpm/yarn script command directly to a Node.js binary invocation.
+   */
+  private resolveNpmScriptToNode(
+    cwd: string,
+    args: string[],
+    nodeExec: string
+  ): { binary: string; args: string[] } | null {
+    if (!args || args.length === 0) return null;
+
+    let targetScript = args[0];
+    let extraArgs = args.slice(1);
+
+    if (targetScript === 'run' && args[1]) {
+      targetScript = args[1];
+      extraArgs = args.slice(2);
+    }
+
+    const pkgPath = path.join(cwd, 'package.json');
+    if (!fs.existsSync(pkgPath)) return null;
+
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const scriptCmd = pkg.scripts?.[targetScript];
+      if (!scriptCmd || typeof scriptCmd !== 'string') return null;
+
+      const parts = scriptCmd.trim().split(/\s+/);
+      const cmdName = parts[0];
+      const cmdArgs = [...parts.slice(1), ...extraArgs];
+
+      // 1. Direct node script (e.g. "node server.js" or "node dist/index.js")
+      if (cmdName === 'node') {
+        const fileTarget = path.resolve(cwd, cmdArgs[0]);
+        if (fs.existsSync(fileTarget)) {
+          return { binary: nodeExec, args: [fileTarget, ...cmdArgs.slice(1)] };
+        }
+      }
+
+      // 2. Next.js CLI (e.g. "next start --port 4545" or "next dev")
+      if (cmdName === 'next') {
+        const nextBin = path.join(cwd, 'node_modules', 'next', 'dist', 'bin', 'next');
+        if (fs.existsSync(nextBin)) {
+          return { binary: nodeExec, args: [nextBin, ...cmdArgs] };
+        }
+      }
+
+      // 3. Local package binary in node_modules/<cmdName>/package.json "bin"
+      const localPkgJson = path.join(cwd, 'node_modules', cmdName, 'package.json');
+      if (fs.existsSync(localPkgJson)) {
+        const lpkg = JSON.parse(fs.readFileSync(localPkgJson, 'utf8'));
+        let relBin: string | undefined;
+        if (typeof lpkg.bin === 'string') {
+          relBin = lpkg.bin;
+        } else if (lpkg.bin && typeof lpkg.bin === 'object') {
+          relBin = lpkg.bin[cmdName] || (Object.values(lpkg.bin)[0] as string);
+        }
+        if (relBin) {
+          const resolvedBin = path.resolve(cwd, 'node_modules', cmdName, relBin);
+          if (fs.existsSync(resolvedBin)) {
+            return { binary: nodeExec, args: [resolvedBin, ...cmdArgs] };
+          }
+        }
+      }
+    } catch {
+      // Ignore parse errors and fallback to standard resolution
+    }
+
+    return null;
   }
 
   /**
