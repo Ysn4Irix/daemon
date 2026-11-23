@@ -169,3 +169,49 @@ test('ProcessSupervisor resolves npm and command runners directly', async () => 
   await supervisor.deleteProcess(registered.id);
   await supervisor.shutdown();
 });
+
+test('ProcessSupervisor restartProcess does not enter restarting loop on repeated or concurrent restarts', async () => {
+  const storage = new StorageManager();
+  const supervisor = new ProcessSupervisor(storage);
+  await supervisor.init();
+
+  const registered = await supervisor.registerProcess({
+    name: 'restart-loop-regression',
+    script: sampleScript,
+    cwd: currentDir,
+    autoRestart: true,
+    maxRestarts: 5,
+    restartDelayMs: 200,
+  });
+
+  const started = await supervisor.startProcess(registered.id);
+  assert.equal(started.status, 'running');
+  assert.ok(started.pid && started.pid > 0);
+  const firstPid = started.pid!;
+
+  // Trigger concurrent restarts while process is actively running
+  const [r1, r2] = await Promise.all([
+    supervisor.restartProcess(registered.id),
+    supervisor.restartProcess(registered.id),
+  ]);
+
+  assert.equal(r2.status, 'running');
+  assert.ok(r2.pid && r2.pid > 0);
+  assert.notEqual(r2.pid, firstPid, 'New PID should differ from initial PID');
+  assert.equal(isProcessAlive(firstPid), false, 'Initial PID must be terminated');
+  if (r1.pid && r1.pid !== r2.pid) {
+    assert.equal(isProcessAlive(r1.pid), false, 'Intermediate PID must be terminated');
+  }
+
+  // Wait beyond restartDelayMs to verify no stale exit triggers a restarting loop
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+
+  const runtime = supervisor.getRuntime(registered.id);
+  assert.equal(runtime?.status, 'running');
+  assert.equal(runtime?.restarts, 0);
+  assert.equal(runtime?.pid, r2.pid);
+  assert.equal(isProcessAlive(r2.pid!), true);
+
+  await supervisor.deleteProcess(registered.id);
+  await supervisor.shutdown();
+});

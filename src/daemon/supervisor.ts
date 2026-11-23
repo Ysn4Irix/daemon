@@ -28,6 +28,7 @@ interface ManagedProcess {
   lastExitCode: number | null;
   lastExitTime: string | null;
   restartTimer: NodeJS.Timeout | null;
+  controlToken: number;
   logStreamOut: fs.WriteStream | null;
   logStreamErr: fs.WriteStream | null;
   recentLogsOut: string[];
@@ -41,6 +42,8 @@ export class ProcessSupervisor extends EventEmitter {
   private processes = new Map<string, ManagedProcess>();
   private storage: StorageManager;
   private metricsInterval: NodeJS.Timeout | null = null;
+  private stoppedChildren = new WeakSet<ChildProcess>();
+  private operationQueues = new Map<string, Promise<unknown>>();
 
   constructor(storage: StorageManager) {
     super();
@@ -65,6 +68,7 @@ export class ProcessSupervisor extends EventEmitter {
         lastExitCode: null,
         lastExitTime: null,
         restartTimer: null,
+        controlToken: 0,
         logStreamOut: null,
         logStreamErr: null,
         recentLogsOut: [],
@@ -117,6 +121,7 @@ export class ProcessSupervisor extends EventEmitter {
       lastExitCode: null,
       lastExitTime: null,
       restartTimer: null,
+      controlToken: 0,
       logStreamOut: null,
       logStreamErr: null,
       recentLogsOut: [],
@@ -131,9 +136,93 @@ export class ProcessSupervisor extends EventEmitter {
   }
 
   /**
+   * Serializes lifecycle operations (start, stop, restart, delete) per process ID
+   * to prevent concurrent spawns or orphan processes.
+   */
+  private enqueue<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.operationQueues.get(id) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tail = next.then(
+      () => {
+        if (this.operationQueues.get(id) === tail) {
+          this.operationQueues.delete(id);
+        }
+      },
+      () => {
+        if (this.operationQueues.get(id) === tail) {
+          this.operationQueues.delete(id);
+        }
+      }
+    );
+    this.operationQueues.set(id, tail);
+    return next;
+  }
+
+  /**
+   * Waits for an old child process and its OS PID to finish exiting before releasing locks/ports.
+   */
+  private waitForTermination(
+    child: ChildProcess | null,
+    pid: number | null,
+    timeoutMs = 3000
+  ): Promise<void> {
+    return new Promise((resolve) => {
+      const childAlive = child !== null && child.exitCode === null && child.signalCode === null;
+      const pidAlive = pid !== null && isProcessAlive(pid);
+
+      if (!childAlive && !pidAlive) {
+        resolve();
+        return;
+      }
+
+      let settled = false;
+      let pollTimer: NodeJS.Timeout | null = null;
+      let timeoutTimer: NodeJS.Timeout | null = null;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (pollTimer) clearInterval(pollTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (child) {
+          child.removeListener('exit', onExit);
+          child.removeListener('close', onExit);
+        }
+        resolve();
+      };
+
+      const onExit = () => {
+        if (pid !== null && isProcessAlive(pid)) {
+          return;
+        }
+        finish();
+      };
+
+      if (child) {
+        child.once('exit', onExit);
+        child.once('close', onExit);
+      }
+
+      if (pid !== null) {
+        pollTimer = setInterval(() => {
+          if (!isProcessAlive(pid)) {
+            finish();
+          }
+        }, 25);
+      }
+
+      timeoutTimer = setTimeout(finish, timeoutMs);
+    });
+  }
+
+  /**
    * Starts a process in the background with zero UI interruption.
    */
   async startProcess(id: string): Promise<ProcessRuntime> {
+    return this.enqueue(id, () => this.startProcessInternal(id));
+  }
+
+  private async startProcessInternal(id: string): Promise<ProcessRuntime> {
     const managed = this.processes.get(id);
     if (!managed) {
       throw new Error(`Process with ID '${id}' not found`);
@@ -146,6 +235,8 @@ export class ProcessSupervisor extends EventEmitter {
         return this.getRuntime(id)!;
       }
     }
+
+    managed.controlToken += 1;
 
     // Clear any pending restart timer
     if (managed.restartTimer) {
@@ -237,13 +328,18 @@ export class ProcessSupervisor extends EventEmitter {
 
     // Handle exit
     child.on('exit', (code, signal) => {
-      this.handleProcessExit(id, code, signal);
+      this.handleProcessExit(id, child, code, signal);
     });
 
     child.on('error', (err) => {
       console.error(`[supervisor] Process '${config.name}' error:`, err);
       const timestamp = new Date().toISOString();
-      errStream.write(`[${timestamp}] [DAEMON_ERROR] ${err.message}\n`);
+      try {
+        errStream.write(`[${timestamp}] [DAEMON_ERROR] ${err.message}\n`);
+      } catch {}
+      if (managed.child === child && !child.pid && !this.stoppedChildren.has(child)) {
+        this.handleProcessExit(id, child, 1, null);
+      }
     });
 
     // Unref child so supervisor doesn't block
@@ -256,21 +352,37 @@ export class ProcessSupervisor extends EventEmitter {
    * Stops a running process and terminates its entire process tree.
    */
   async stopProcess(id: string): Promise<boolean> {
+    return this.enqueue(id, () => this.stopProcessInternal(id));
+  }
+
+  private async stopProcessInternal(id: string): Promise<boolean> {
     const managed = this.processes.get(id);
     if (!managed) {
       throw new Error(`Process with ID '${id}' not found`);
     }
+
+    managed.controlToken += 1;
 
     if (managed.restartTimer) {
       clearTimeout(managed.restartTimer);
       managed.restartTimer = null;
     }
 
+    const oldChild = managed.child;
+    const oldPid = managed.pid;
+    if (oldChild) {
+      this.stoppedChildren.add(oldChild);
+    }
+
     managed.status = 'stopping';
     this.emit('status-change', { id, status: managed.status });
 
-    if (managed.pid) {
-      await terminateProcessTree(managed.pid);
+    if (oldChild || oldPid) {
+      const exitWait = this.waitForTermination(oldChild, oldPid, 3000);
+      if (oldPid) {
+        await terminateProcessTree(oldPid);
+      }
+      await exitWait;
     }
 
     this.cleanupStreams(managed);
@@ -287,12 +399,14 @@ export class ProcessSupervisor extends EventEmitter {
    * Restarts a process.
    */
   async restartProcess(id: string): Promise<ProcessRuntime> {
-    await this.stopProcess(id);
-    const managed = this.processes.get(id);
-    if (managed) {
-      managed.restarts = 0; // Reset restart count on explicit restart
-    }
-    return this.startProcess(id);
+    return this.enqueue(id, async () => {
+      await this.stopProcessInternal(id);
+      const managed = this.processes.get(id);
+      if (managed) {
+        managed.restarts = 0; // Reset restart count on explicit restart
+      }
+      return this.startProcessInternal(id);
+    });
   }
 
   /**
@@ -302,10 +416,15 @@ export class ProcessSupervisor extends EventEmitter {
     if (!this.processes.has(id)) {
       return false;
     }
-    await this.stopProcess(id);
-    this.processes.delete(id);
-    this.persistState();
-    return true;
+    return this.enqueue(id, async () => {
+      if (!this.processes.has(id)) {
+        return false;
+      }
+      await this.stopProcessInternal(id);
+      this.processes.delete(id);
+      this.persistState();
+      return true;
+    });
   }
 
   /**
@@ -528,11 +647,14 @@ export class ProcessSupervisor extends EventEmitter {
    */
   private handleProcessExit(
     id: string,
+    child: ChildProcess,
     code: number | null,
     signal: NodeJS.Signals | null
   ): void {
     const managed = this.processes.get(id);
-    if (!managed) return;
+    if (!managed || managed.child !== child || this.stoppedChildren.has(child)) {
+      return;
+    }
 
     this.cleanupStreams(managed);
     managed.child = null;
@@ -573,6 +695,7 @@ export class ProcessSupervisor extends EventEmitter {
         const baseDelay = config.restartDelayMs ?? 1000;
         // Exponential backoff capped at 30 seconds
         const delay = Math.min(30000, baseDelay * Math.pow(1.5, managed.restarts - 1));
+        const timerToken = managed.controlToken;
 
         this.emit('status-change', {
           id,
@@ -584,7 +707,16 @@ export class ProcessSupervisor extends EventEmitter {
 
         managed.restartTimer = setTimeout(() => {
           managed.restartTimer = null;
-          this.startProcess(id).catch((err) => {
+          if (managed.controlToken !== timerToken) {
+            return;
+          }
+          this.enqueue(id, async () => {
+            const current = this.processes.get(id);
+            if (!current || current.controlToken !== timerToken) {
+              return;
+            }
+            await this.startProcessInternal(id);
+          }).catch((err) => {
             console.error(`[supervisor] Auto-restart failed for ${config.name}:`, err);
           });
         }, delay);
