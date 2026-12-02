@@ -208,7 +208,7 @@ export function getDashboardHtml(): string {
     th, td {
       padding: 0.75rem 0.5rem;
       border-bottom: 1px solid var(--border);
-      vertical-align: top;
+      vertical-align: middle;
     }
 
     th {
@@ -272,10 +272,11 @@ export function getDashboardHtml(): string {
       white-space: nowrap;
     }
 
-    .actions-cell {
+    .actions-group {
       display: flex;
       gap: 0.5rem;
       flex-wrap: wrap;
+      align-items: center;
     }
 
     .action-btn-sm {
@@ -733,11 +734,13 @@ export function getDashboardHtml(): string {
             <td class="mono proc-pid">\${p.pid ? escapeHtml(p.pid) : '-'}</td>
             <td class="mono proc-mem">\${formatBytes(p.metrics ? p.metrics.memoryRssBytes : 0)}</td>
             <td class="proc-uptime">\${formatUptime(p.uptimeSeconds)}</td>
-            <td class="actions-cell">
-              \${primaryAction}
-              <button type="button" class="action-btn-sm" data-action="restart" data-id="\${escapeHtml(p.id)}">Restart</button>
-              <button type="button" class="action-btn-sm" data-action="logs" data-id="\${escapeHtml(p.id)}" data-name="\${escapeHtml(p.name)}">Logs</button>
-              \${deleteActions}
+            <td>
+              <div class="actions-group">
+                \${primaryAction}
+                <button type="button" class="action-btn-sm" data-action="restart" data-id="\${escapeHtml(p.id)}">Restart</button>
+                <button type="button" class="action-btn-sm" data-action="logs" data-id="\${escapeHtml(p.id)}" data-name="\${escapeHtml(p.name)}">Logs</button>
+                \${deleteActions}
+              </div>
             </td>
           </tr>
         \`;
