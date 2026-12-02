@@ -105,6 +105,12 @@ export class DaemonServer {
       return;
     }
 
+    if (pathname === '/favicon.ico') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     // Authenticate all /api requests
     if (pathname.startsWith('/api')) {
       if (!this.authenticate(req, parsedUrl)) {
@@ -196,9 +202,13 @@ export class DaemonServer {
         return;
       }
 
-      const registered = await this.supervisor.registerProcess(body);
-      const started = await this.supervisor.startProcess(registered.id);
-      this.sendJson(res, 201, { success: true, data: started });
+      try {
+        const registered = await this.supervisor.registerProcess(body);
+        const started = await this.supervisor.startProcess(registered.id);
+        this.sendJson(res, 201, { success: true, data: started });
+      } catch (err: any) {
+        this.sendJson(res, 409, { success: false, error: err.message });
+      }
       return;
     }
 

@@ -39,6 +39,7 @@ export interface ProcessRuntime {
   restarts: number;
   lastExitCode: number | null;
   lastExitTime: string | null;
+  lastError?: string | null;
   metrics: ProcessMetrics;
   logPathOut: string;
   logPathErr: string;

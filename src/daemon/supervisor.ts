@@ -27,6 +27,8 @@ interface ManagedProcess {
   restarts: number;
   lastExitCode: number | null;
   lastExitTime: string | null;
+  lastError: string | null;
+  attemptErrChunks: string[];
   restartTimer: NodeJS.Timeout | null;
   controlToken: number;
   logStreamOut: fs.WriteStream | null;
@@ -67,6 +69,8 @@ export class ProcessSupervisor extends EventEmitter {
         restarts: 0,
         lastExitCode: null,
         lastExitTime: null,
+        lastError: null,
+        attemptErrChunks: [],
         restartTimer: null,
         controlToken: 0,
         logStreamOut: null,
@@ -90,11 +94,48 @@ export class ProcessSupervisor extends EventEmitter {
   }
 
   /**
-   * Registers a new process configuration.
+   * Registers a new process configuration or updates a stopped/crashed configuration with the same name.
    */
   async registerProcess(
     params: Omit<ProcessConfig, 'id' | 'createdAt'> & { id?: string }
   ): Promise<ProcessRuntime> {
+    if (!params.id && params.name) {
+      for (const existing of this.processes.values()) {
+        if (existing.config.name === params.name) {
+          const isActive =
+            existing.status === 'running' ||
+            existing.status === 'starting' ||
+            existing.status === 'restarting' ||
+            existing.status === 'stopping';
+          if (isActive) {
+            throw new Error(
+              `Process '${params.name}' is already ${existing.status} (ID: ${existing.config.id}). Use 'daemon restart ${params.name}' or specify another --name.`
+            );
+          }
+
+          // Reuse existing stopped/crashed process slot cleanly to avoid duplicate entries
+          existing.config = {
+            ...existing.config,
+            script: params.script,
+            cwd: params.cwd || existing.config.cwd,
+            args: params.args || [],
+            isCommand: Boolean(params.isCommand),
+            env: params.env || captureEnvironment(),
+            autoRestart: params.autoRestart !== false,
+            maxRestarts: params.maxRestarts ?? existing.config.maxRestarts ?? 10,
+            restartDelayMs: params.restartDelayMs ?? existing.config.restartDelayMs ?? 1000,
+            nodePath: params.nodePath || resolveNodeBinary(),
+          };
+          existing.restarts = 0;
+          existing.lastError = null;
+          existing.lastExitCode = null;
+          existing.attemptErrChunks = [];
+          this.persistState();
+          return this.getRuntime(existing.config.id)!;
+        }
+      }
+    }
+
     const id = params.id || `app-${Date.now().toString(36)}`;
     const fullConfig: ProcessConfig = {
       id,
@@ -120,6 +161,8 @@ export class ProcessSupervisor extends EventEmitter {
       restarts: 0,
       lastExitCode: null,
       lastExitTime: null,
+      lastError: null,
+      attemptErrChunks: [],
       restartTimer: null,
       controlToken: 0,
       logStreamOut: null,
@@ -245,6 +288,8 @@ export class ProcessSupervisor extends EventEmitter {
     }
 
     managed.status = 'starting';
+    managed.lastError = null;
+    managed.attemptErrChunks = [];
     this.emit('status-change', { id, status: managed.status });
 
     const config = managed.config;
@@ -273,8 +318,9 @@ export class ProcessSupervisor extends EventEmitter {
           DAEMON_PROCESS_ID: id,
           DAEMON_MANAGED: '1',
         },
-        detached: true,
+        detached: resolved.detached,
         windowsHide: true,
+        windowsVerbatimArguments: resolved.windowsVerbatimArguments,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } else {
@@ -315,6 +361,8 @@ export class ProcessSupervisor extends EventEmitter {
         const text = data.toString('utf8');
         managed.recentLogsErr.push(text);
         if (managed.recentLogsErr.length > 200) managed.recentLogsErr.shift();
+        managed.attemptErrChunks.push(text);
+        if (managed.attemptErrChunks.length > 40) managed.attemptErrChunks.shift();
         this.emit('log', { id, type: 'stderr', text });
       });
     }
@@ -390,6 +438,7 @@ export class ProcessSupervisor extends EventEmitter {
     managed.pid = null;
     managed.status = 'stopped';
     managed.startTime = null;
+    managed.lastError = null;
 
     this.emit('status-change', { id, status: managed.status });
     return true;
@@ -467,6 +516,7 @@ export class ProcessSupervisor extends EventEmitter {
       restarts: managed.restarts,
       lastExitCode: managed.lastExitCode,
       lastExitTime: managed.lastExitTime,
+      lastError: managed.lastError,
       metrics: managed.metrics,
       logPathOut: path.join(logsDir, `${id}.out.log`),
       logPathErr: path.join(logsDir, `${id}.err.log`),
@@ -511,18 +561,30 @@ export class ProcessSupervisor extends EventEmitter {
    * On Windows, inspects package.json scripts and maps npm, npx, pnpm, and yarn
    * directly to their Node entrypoint scripts to eliminate batch-file console windows completely.
    */
-  private resolveCommand(config: ProcessConfig): { binary: string; args: string[] } {
+  private resolveCommand(config: ProcessConfig): {
+    binary: string;
+    args: string[];
+    detached: boolean;
+    windowsVerbatimArguments?: boolean;
+  } {
     if (process.platform === 'win32') {
       const nodeExec = resolveNodeBinary(config.nodePath);
       const nodeDir = path.dirname(nodeExec);
       const scriptBase = path.basename(config.script).toLowerCase().replace(/\.(cmd|bat|exe)$/, '');
+      const rawArgs = config.args || [];
+      const hasShellToken = rawArgs.some((a) => ['&&', '||', '|', '&', '>', '>>', '<'].includes(a));
+
+      // Direct node command (unless chaining via standalone shell tokens)
+      if (scriptBase === 'node' && !hasShellToken) {
+        return { binary: nodeExec, args: rawArgs, detached: true };
+      }
 
       // For package manager scripts (npm start, npm run dev, pnpm start, yarn start):
       // Inspect package.json in cwd to resolve the underlying command directly to Node.js
-      if (['npm', 'pnpm', 'yarn'].includes(scriptBase)) {
-        const directNode = this.resolveNpmScriptToNode(config.cwd, config.args || [], nodeExec);
+      if (['npm', 'pnpm', 'yarn'].includes(scriptBase) && !hasShellToken) {
+        const directNode = this.resolveNpmScriptToNode(config.cwd, rawArgs, nodeExec);
         if (directNode) {
-          return directNode;
+          return { ...directNode, detached: true };
         }
       }
 
@@ -530,7 +592,7 @@ export class ProcessSupervisor extends EventEmitter {
       if (scriptBase === 'npm') {
         const npmCli = path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
         if (fs.existsSync(npmCli)) {
-          return { binary: nodeExec, args: [npmCli, ...(config.args || [])] };
+          return { binary: nodeExec, args: [npmCli, ...rawArgs], detached: true };
         }
       }
 
@@ -538,7 +600,7 @@ export class ProcessSupervisor extends EventEmitter {
       if (scriptBase === 'npx') {
         const npxCli = path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js');
         if (fs.existsSync(npxCli)) {
-          return { binary: nodeExec, args: [npxCli, ...(config.args || [])] };
+          return { binary: nodeExec, args: [npxCli, ...rawArgs], detached: true };
         }
       }
 
@@ -546,11 +608,11 @@ export class ProcessSupervisor extends EventEmitter {
       if (scriptBase === 'pnpm') {
         const pnpmMjs = path.join(nodeDir, 'node_modules', 'pnpm', 'bin', 'pnpm.mjs');
         if (fs.existsSync(pnpmMjs)) {
-          return { binary: nodeExec, args: [pnpmMjs, ...(config.args || [])] };
+          return { binary: nodeExec, args: [pnpmMjs, ...rawArgs], detached: true };
         }
         const pnpmCjs = path.join(nodeDir, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs');
         if (fs.existsSync(pnpmCjs)) {
-          return { binary: nodeExec, args: [pnpmCjs, ...(config.args || [])] };
+          return { binary: nodeExec, args: [pnpmCjs, ...rawArgs], detached: true };
         }
       }
 
@@ -558,18 +620,24 @@ export class ProcessSupervisor extends EventEmitter {
       if (scriptBase === 'yarn') {
         const yarnJs = path.join(nodeDir, 'node_modules', 'yarn', 'bin', 'yarn.js');
         if (fs.existsSync(yarnJs)) {
-          return { binary: nodeExec, args: [yarnJs, ...(config.args || [])] };
+          return { binary: nodeExec, args: [yarnJs, ...rawArgs], detached: true };
         }
       }
 
-      // For generic commands on Windows: spawn cmd.exe with detached and windowsHide
-      const fullCmd = [config.script, ...(config.args || [])].join(' ');
-      return { binary: 'cmd.exe', args: ['/c', fullCmd] };
+      // Generic Windows shell command: keep attached to hidden pipe and pass verbatim command string
+      // so child stdout/stderr are preserved without flashing a console window.
+      const fullCmd = [config.script, ...rawArgs].join(' ');
+      return {
+        binary: 'cmd.exe',
+        args: ['/d', '/s', '/c', `"${fullCmd}"`],
+        detached: false,
+        windowsVerbatimArguments: true,
+      };
     }
 
     // Non-Windows: run via standard shell
     const fullCmd = [config.script, ...(config.args || [])].join(' ');
-    return { binary: '/bin/sh', args: ['-c', fullCmd] };
+    return { binary: '/bin/sh', args: ['-c', fullCmd], detached: true };
   }
 
   /**
@@ -643,6 +711,47 @@ export class ProcessSupervisor extends EventEmitter {
   }
 
   /**
+   * Extracts a concise diagnostic error message and flags deterministic port conflicts.
+   */
+  private extractExitDiagnostics(
+    errChunks: string[],
+    code: number | null,
+    signal: NodeJS.Signals | null
+  ): { message: string; isPortConflict: boolean } {
+    const combined = errChunks.join('');
+    if (/EADDRINUSE|address already in use/i.test(combined)) {
+      const portMatch = combined.match(/(?:EADDRINUSE[^:\n]*:|address already in use\s*:+|:)(\d{2,5})\b/i);
+      const port = portMatch ? portMatch[1] : null;
+      return {
+        isPortConflict: true,
+        message: port
+          ? `Port ${port} is already in use by another process (EADDRINUSE). Stop the conflicting process first.`
+          : 'Network port is already in use by another process (EADDRINUSE).',
+      };
+    }
+
+    const lines = combined
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    const errLine = lines.find((l) => /(Error:|Cannot find module|ENOENT|EACCES|Exception)/i.test(l));
+    if (errLine) {
+      return {
+        isPortConflict: false,
+        message: errLine.slice(0, 180),
+      };
+    }
+
+    if (signal) {
+      return { isPortConflict: false, message: `Terminated by signal ${signal}` };
+    }
+    return {
+      isPortConflict: false,
+      message: `Exited unexpectedly with code ${code ?? 'unknown'}`,
+    };
+  }
+
+  /**
    * Internal exit handler managing crash detection and auto-restarts.
    */
   private handleProcessExit(
@@ -673,6 +782,7 @@ export class ProcessSupervisor extends EventEmitter {
     // If stopped intentionally, do not auto-restart
     if (managed.status === 'stopping' || managed.status === 'stopped') {
       managed.status = 'stopped';
+      managed.lastError = null;
       this.emit('status-change', { id, status: managed.status, code });
       return;
     }
@@ -680,17 +790,24 @@ export class ProcessSupervisor extends EventEmitter {
     // Clean exit with code 0 (e.g. short-lived command or normal completion)
     if (code === 0 && signal === null) {
       managed.status = 'stopped';
+      managed.lastError = null;
       this.emit('status-change', { id, status: managed.status, code });
       return;
     }
+
+    const diagnostics = this.extractExitDiagnostics(managed.attemptErrChunks, code, signal);
+    managed.lastError = diagnostics.message;
 
     // Unexpected exit or crash
     const config = managed.config;
     if (config.autoRestart !== false) {
       managed.restarts += 1;
-      const max = config.maxRestarts ?? 10;
+      const configuredMax = config.maxRestarts ?? 10;
+      const effectiveMax = diagnostics.isPortConflict
+        ? Math.min(configuredMax, 1)
+        : configuredMax;
 
-      if (managed.restarts <= max) {
+      if (managed.restarts <= effectiveMax) {
         managed.status = 'restarting';
         const baseDelay = config.restartDelayMs ?? 1000;
         // Exponential backoff capped at 30 seconds
@@ -726,7 +843,7 @@ export class ProcessSupervisor extends EventEmitter {
     }
 
     managed.status = 'crashed';
-    this.emit('status-change', { id, status: managed.status, code });
+    this.emit('status-change', { id, status: managed.status, code, error: managed.lastError });
   }
 
   /**

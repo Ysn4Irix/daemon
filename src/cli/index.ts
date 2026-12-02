@@ -222,6 +222,9 @@ async function handleList(): Promise<void> {
       memMb.padEnd(14) +
       uptime
     );
+    if (p.lastError && (p.status === 'crashed' || p.status === 'restarting')) {
+      console.log(`  [!] ${p.lastError}`);
+    }
   }
   console.log('');
 }
@@ -320,7 +323,11 @@ async function handleUi(): Promise<void> {
   console.log(`Opening Web Dashboard at: ${dashboardUrl}`);
 
   if (process.platform === 'win32') {
-    spawn('cmd', ['/c', 'start', '', dashboardUrl], { detached: true, stdio: 'ignore' });
+    spawn('cmd', ['/c', 'start', '', dashboardUrl], {
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
   } else {
     spawn('xdg-open', [dashboardUrl], { detached: true, stdio: 'ignore' });
   }
